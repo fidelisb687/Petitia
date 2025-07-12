@@ -6,8 +6,16 @@
 (define-constant ERR_INVALID_PETITION (err u104))
 (define-constant ERR_EMPTY_TITLE (err u105))
 (define-constant ERR_EMPTY_DESCRIPTION (err u106))
+(define-constant ERR_MILESTONE_NOT_FOUND (err u107))
+(define-constant ERR_MILESTONE_ALREADY_EXISTS (err u108))
+(define-constant ERR_MILESTONE_NOT_REACHED (err u109))
+(define-constant ERR_REWARD_ALREADY_CLAIMED (err u110))
+(define-constant ERR_INVALID_MILESTONE (err u111))
+(define-constant ERR_INSUFFICIENT_BALANCE (err u112))
 
 (define-data-var petition-counter uint u0)
+(define-data-var milestone-counter uint u0)
+(define-data-var reward-pool uint u0)
 
 (define-map petitions
   { petition-id: uint }
@@ -41,6 +49,35 @@
   { signers: (list 1000 principal) }
 )
 
+(define-map petition-milestones
+  { petition-id: uint, milestone-id: uint }
+  {
+    signature-threshold: uint,
+    reward-amount: uint,
+    description: (string-ascii 300),
+    is-achieved: bool,
+    achieved-at: (optional uint)
+  }
+)
+
+(define-map milestone-participants
+  { petition-id: uint, milestone-id: uint }
+  { participants: (list 1000 principal) }
+)
+
+(define-map user-milestone-rewards
+  { user: principal, petition-id: uint, milestone-id: uint }
+  {
+    reward-amount: uint,
+    claimed-at: uint
+  }
+)
+
+(define-map petition-milestone-count
+  { petition-id: uint }
+  { count: uint }
+)
+
 (define-public (create-petition (title (string-ascii 200)) (description (string-ascii 1000)) (target-signatures uint) (duration-blocks uint))
   (let
     (
@@ -68,6 +105,7 @@
     )
     
     (var-set petition-counter petition-id)
+    (map-set petition-milestone-count { petition-id: petition-id } { count: u0 })
     (ok petition-id)
   )
 )
@@ -107,6 +145,8 @@
       (merge petition { current-signatures: (+ (get current-signatures petition) u1) })
     )
     
+    (unwrap-panic (check-and-complete-milestones petition-id (+ (get current-signatures petition) u1)))
+    
     (ok true)
   )
 )
@@ -125,6 +165,158 @@
     )
     
     (ok true)
+  )
+)
+
+(define-public (create-milestone (petition-id uint) (signature-threshold uint) (reward-amount uint) (description (string-ascii 300)))
+  (let
+    (
+      (petition (unwrap! (map-get? petitions { petition-id: petition-id }) ERR_PETITION_NOT_FOUND))
+      (current-milestone-count (default-to u0 (get count (map-get? petition-milestone-count { petition-id: petition-id }))))
+      (milestone-id (+ current-milestone-count u1))
+    )
+    (asserts! (is-eq tx-sender (get creator petition)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active petition) ERR_PETITION_CLOSED)
+    (asserts! (> signature-threshold u0) ERR_INVALID_MILESTONE)
+    (asserts! (< signature-threshold (get target-signatures petition)) ERR_INVALID_MILESTONE)
+    (asserts! (> (len description) u0) ERR_INVALID_MILESTONE)
+    (asserts! (is-none (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id })) ERR_MILESTONE_ALREADY_EXISTS)
+    
+    (map-set petition-milestones
+      { petition-id: petition-id, milestone-id: milestone-id }
+      {
+        signature-threshold: signature-threshold,
+        reward-amount: reward-amount,
+        description: description,
+        is-achieved: false,
+        achieved-at: none
+      }
+    )
+    
+    (map-set petition-milestone-count
+      { petition-id: petition-id }
+      { count: milestone-id }
+    )
+    
+    (var-set milestone-counter (+ (var-get milestone-counter) u1))
+    (var-set reward-pool (+ (var-get reward-pool) reward-amount))
+    
+    (ok milestone-id)
+  )
+)
+
+(define-public (fund-reward-pool (amount uint))
+  (begin
+    (asserts! (> amount u0) ERR_INVALID_MILESTONE)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set reward-pool (+ (var-get reward-pool) amount))
+    (ok true)
+  )
+)
+
+(define-private (check-and-complete-milestones (petition-id uint) (current-signatures uint))
+  (let
+    (
+      (milestone-count (default-to u0 (get count (map-get? petition-milestone-count { petition-id: petition-id }))))
+    )
+    (fold check-milestone-completion (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { petition-id: petition-id, current-signatures: current-signatures, milestone-count: milestone-count })
+    (ok true)
+  )
+)
+
+(define-private (check-milestone-completion (milestone-id uint) (ctx { petition-id: uint, current-signatures: uint, milestone-count: uint }))
+  (let
+    (
+      (petition-id (get petition-id ctx))
+      (current-signatures (get current-signatures ctx))
+      (milestone-count (get milestone-count ctx))
+    )
+    (if (and (<= milestone-id milestone-count) (> milestone-id u0))
+      (match (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id })
+        milestone
+          (if (and (not (get is-achieved milestone))
+                   (>= current-signatures (get signature-threshold milestone)))
+            (begin
+              (map-set petition-milestones
+                { petition-id: petition-id, milestone-id: milestone-id }
+                (merge milestone { is-achieved: true, achieved-at: (some stacks-block-height) })
+              )
+              (unwrap-panic (distribute-milestone-rewards petition-id milestone-id))
+              ctx
+            )
+            ctx
+          )
+        ctx
+      )
+      ctx
+    )
+  )
+)
+
+(define-private (distribute-milestone-rewards (petition-id uint) (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+      (reward-amount (get reward-amount milestone))
+      (signers (get signers (unwrap! (map-get? petition-signers { petition-id: petition-id }) (ok true))))
+      (num-signers (len signers))
+    )
+    (if (> num-signers u0)
+      (let
+        (
+          (reward-per-user (/ reward-amount num-signers))
+        )
+        (if (> reward-per-user u0)
+          (begin
+            (map-set milestone-participants
+              { petition-id: petition-id, milestone-id: milestone-id }
+              { participants: signers }
+            )
+            (fold mark-user-reward signers { petition-id: petition-id, milestone-id: milestone-id, reward-amount: reward-per-user })
+            (ok true)
+          )
+          (ok true)
+        )
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-private (mark-user-reward (user principal) (ctx { petition-id: uint, milestone-id: uint, reward-amount: uint }))
+  (let
+    (
+      (petition-id (get petition-id ctx))
+      (milestone-id (get milestone-id ctx))
+      (reward-amount (get reward-amount ctx))
+    )
+    (map-set user-milestone-rewards
+      { user: user, petition-id: petition-id, milestone-id: milestone-id }
+      {
+        reward-amount: reward-amount,
+        claimed-at: stacks-block-height
+      }
+    )
+    ctx
+  )
+)
+
+(define-public (claim-milestone-reward (petition-id uint) (milestone-id uint))
+  (let
+    (
+      (milestone (unwrap! (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id }) ERR_MILESTONE_NOT_FOUND))
+      (user-reward (unwrap! (map-get? user-milestone-rewards { user: tx-sender, petition-id: petition-id, milestone-id: milestone-id }) ERR_REWARD_ALREADY_CLAIMED))
+      (reward-amount (get reward-amount user-reward))
+    )
+    (asserts! (get is-achieved milestone) ERR_MILESTONE_NOT_REACHED)
+    (asserts! (>= (var-get reward-pool) reward-amount) ERR_INSUFFICIENT_BALANCE)
+    
+    (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+    (var-set reward-pool (- (var-get reward-pool) reward-amount))
+    
+    (map-delete user-milestone-rewards { user: tx-sender, petition-id: petition-id, milestone-id: milestone-id })
+    
+    (ok reward-amount)
   )
 )
 
@@ -192,5 +384,113 @@
         percentage: (/ (* (get current-signatures petition) u100) (get target-signatures petition))
       }
     { current: u0, target: u0, percentage: u0 }
+  )
+)
+
+(define-read-only (get-milestone (petition-id uint) (milestone-id uint))
+  (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-petition-milestones (petition-id uint))
+  (let
+    (
+      (milestone-count (default-to u0 (get count (map-get? petition-milestone-count { petition-id: petition-id }))))
+    )
+    (map get-milestone-data (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10))
+  )
+)
+
+(define-private (get-milestone-data (milestone-id uint))
+  (let
+    (
+      (petition-id u1)
+    )
+    (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id })
+  )
+)
+
+(define-read-only (get-user-milestone-reward (user principal) (petition-id uint) (milestone-id uint))
+  (map-get? user-milestone-rewards { user: user, petition-id: petition-id, milestone-id: milestone-id })
+)
+
+(define-read-only (get-milestone-participants (petition-id uint) (milestone-id uint))
+  (default-to (list) (get participants (map-get? milestone-participants { petition-id: petition-id, milestone-id: milestone-id })))
+)
+
+(define-read-only (get-total-milestone-count)
+  (var-get milestone-counter)
+)
+
+(define-read-only (get-reward-pool-balance)
+  (var-get reward-pool)
+)
+
+(define-read-only (get-petition-milestone-count (petition-id uint))
+  (default-to u0 (get count (map-get? petition-milestone-count { petition-id: petition-id })))
+)
+
+(define-read-only (is-milestone-achieved (petition-id uint) (milestone-id uint))
+  (match (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id })
+    milestone (get is-achieved milestone)
+    false
+  )
+)
+
+(define-read-only (get-milestone-progress (petition-id uint) (milestone-id uint))
+  (match (map-get? petition-milestones { petition-id: petition-id, milestone-id: milestone-id })
+    milestone
+      (let
+        (
+          (petition (unwrap! (map-get? petitions { petition-id: petition-id }) { current: u0, threshold: u0, percentage: u0, achieved: false }))
+          (current-sigs (get current-signatures petition))
+          (threshold (get signature-threshold milestone))
+        )
+        {
+          current: current-sigs,
+          threshold: threshold,
+          percentage: (if (> threshold u0) (/ (* current-sigs u100) threshold) u0),
+          achieved: (get is-achieved milestone)
+        }
+      )
+    { current: u0, threshold: u0, percentage: u0, achieved: false }
+  )
+)
+
+(define-read-only (get-user-available-rewards (user principal))
+  (let
+    (
+      (user-petitions (get-user-signatures user))
+    )
+    (get total-rewards (fold calculate-user-rewards user-petitions { user: user, total-rewards: u0 }))
+  )
+)
+
+(define-private (calculate-user-rewards (petition-id uint) (ctx { user: principal, total-rewards: uint }))
+  (let
+    (
+      (user (get user ctx))
+      (current-total (get total-rewards ctx))
+      (milestone-count (get-petition-milestone-count petition-id))
+    )
+    { user: user, total-rewards: (get total (fold sum-milestone-rewards (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { user: user, petition-id: petition-id, total: current-total, max-milestones: milestone-count })) }
+  )
+)
+
+(define-private (sum-milestone-rewards (milestone-id uint) (ctx { user: principal, petition-id: uint, total: uint, max-milestones: uint }))
+  (let
+    (
+      (user (get user ctx))
+      (petition-id (get petition-id ctx))
+      (current-total (get total ctx))
+      (max-milestones (get max-milestones ctx))
+    )
+    (if (<= milestone-id max-milestones)
+      (match (map-get? user-milestone-rewards { user: user, petition-id: petition-id, milestone-id: milestone-id })
+        reward
+          (merge ctx { total: (+ current-total (get reward-amount reward)) })
+        ctx
+      )
+      ctx
+    )
   )
 )
