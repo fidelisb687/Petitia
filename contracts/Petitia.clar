@@ -12,10 +12,17 @@
 (define-constant ERR_REWARD_ALREADY_CLAIMED (err u110))
 (define-constant ERR_INVALID_MILESTONE (err u111))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u112))
+(define-constant ERR_NOT_VERIFIER (err u113))
+(define-constant ERR_INVALID_VERIFICATION_LEVEL (err u114))
+(define-constant ERR_ALREADY_VERIFIED (err u115))
+(define-constant ERR_VERIFICATION_NOT_FOUND (err u116))
+(define-constant ERR_INSUFFICIENT_REPUTATION (err u117))
+(define-constant ERR_VERIFIER_ALREADY_EXISTS (err u118))
 
 (define-data-var petition-counter uint u0)
 (define-data-var milestone-counter uint u0)
 (define-data-var reward-pool uint u0)
+(define-data-var verifier-counter uint u0)
 
 (define-map petitions
   { petition-id: uint }
@@ -27,7 +34,10 @@
     current-signatures: uint,
     created-at: uint,
     deadline: uint,
-    is-active: bool
+    is-active: bool,
+    verification-level: uint,
+    verified-by: (optional principal),
+    verification-timestamp: (optional uint)
   }
 )
 
@@ -78,6 +88,50 @@
   { count: uint }
 )
 
+;; Verification system maps
+(define-map verifiers
+  { verifier: principal }
+  {
+    verification-level: uint,
+    reputation-score: uint,
+    verified-count: uint,
+    active: bool,
+    registered-at: uint
+  }
+)
+
+(define-map creator-reputation
+  { creator: principal }
+  {
+    total-petitions: uint,
+    successful-petitions: uint,
+    reputation-score: uint,
+    verification-level: uint,
+    trust-score: uint
+  }
+)
+
+(define-map petition-verifications
+  { petition-id: uint }
+  {
+    verification-requests: (list 10 principal),
+    verification-level: uint,
+    verified-by: (optional principal),
+    verification-timestamp: (optional uint),
+    verification-notes: (optional (string-ascii 500))
+  }
+)
+
+(define-map verification-challenges
+  { petition-id: uint, challenger: principal }
+  {
+    challenge-reason: (string-ascii 300),
+    challenge-timestamp: uint,
+    resolved: bool,
+    resolution: (optional (string-ascii 300))
+  }
+)
+
 (define-public (create-petition (title (string-ascii 200)) (description (string-ascii 1000)) (target-signatures uint) (duration-blocks uint))
   (let
     (
@@ -100,12 +154,31 @@
         current-signatures: u0,
         created-at: current-block,
         deadline: deadline,
-        is-active: true
+        is-active: true,
+        verification-level: u0,
+        verified-by: none,
+        verification-timestamp: none
       }
     )
     
     (var-set petition-counter petition-id)
     (map-set petition-milestone-count { petition-id: petition-id } { count: u0 })
+    
+    ;; Initialize petition verification data
+    (map-set petition-verifications
+      { petition-id: petition-id }
+      {
+        verification-requests: (list),
+        verification-level: u0,
+        verified-by: none,
+        verification-timestamp: none,
+        verification-notes: none
+      }
+    )
+    
+    ;; Update creator reputation
+    (unwrap-panic (update-creator-reputation tx-sender petition-id false))
+    
     (ok petition-id)
   )
 )
@@ -162,6 +235,129 @@
     (map-set petitions
       { petition-id: petition-id }
       (merge petition { is-active: false })
+    )
+    
+    (ok true)
+  )
+)
+
+;; Verification and reputation system functions
+(define-public (register-verifier (verification-level uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (<= verification-level u3) ERR_INVALID_VERIFICATION_LEVEL)
+    (asserts! (is-none (map-get? verifiers { verifier: tx-sender })) ERR_VERIFIER_ALREADY_EXISTS)
+    
+    (map-set verifiers
+      { verifier: tx-sender }
+      {
+        verification-level: verification-level,
+        reputation-score: u100,
+        verified-count: u0,
+        active: true,
+        registered-at: stacks-block-height
+      }
+    )
+    
+    (var-set verifier-counter (+ (var-get verifier-counter) u1))
+    (ok true)
+  )
+)
+
+(define-public (verify-petition (petition-id uint) (verification-level uint) (verification-notes (optional (string-ascii 500))))
+  (let
+    (
+      (petition (unwrap! (map-get? petitions { petition-id: petition-id }) ERR_PETITION_NOT_FOUND))
+      (verifier-data (unwrap! (map-get? verifiers { verifier: tx-sender }) ERR_NOT_VERIFIER))
+      (current-verification (unwrap! (map-get? petition-verifications { petition-id: petition-id }) ERR_VERIFICATION_NOT_FOUND))
+    )
+    (asserts! (get active verifier-data) ERR_NOT_VERIFIER)
+    (asserts! (>= (get verification-level verifier-data) verification-level) ERR_INVALID_VERIFICATION_LEVEL)
+    (asserts! (<= verification-level u3) ERR_INVALID_VERIFICATION_LEVEL)
+    (asserts! (< (get verification-level current-verification) verification-level) ERR_ALREADY_VERIFIED)
+    
+    ;; Update petition verification
+    (map-set petition-verifications
+      { petition-id: petition-id }
+      (merge current-verification {
+        verification-level: verification-level,
+        verified-by: (some tx-sender),
+        verification-timestamp: (some stacks-block-height),
+        verification-notes: verification-notes
+      })
+    )
+    
+    ;; Update petition data
+    (map-set petitions
+      { petition-id: petition-id }
+      (merge petition {
+        verification-level: verification-level,
+        verified-by: (some tx-sender),
+        verification-timestamp: (some stacks-block-height)
+      })
+    )
+    
+    ;; Update verifier stats
+    (map-set verifiers
+      { verifier: tx-sender }
+      (merge verifier-data {
+        verified-count: (+ (get verified-count verifier-data) u1),
+        reputation-score: (+ (get reputation-score verifier-data) (* verification-level u10))
+      })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (challenge-verification (petition-id uint) (reason (string-ascii 300)))
+  (let
+    (
+      (petition (unwrap! (map-get? petitions { petition-id: petition-id }) ERR_PETITION_NOT_FOUND))
+    )
+    (asserts! (> (get verification-level petition) u0) ERR_VERIFICATION_NOT_FOUND)
+    (asserts! (> (len reason) u0) ERR_INVALID_VERIFICATION_LEVEL)
+    
+    (map-set verification-challenges
+      { petition-id: petition-id, challenger: tx-sender }
+      {
+        challenge-reason: reason,
+        challenge-timestamp: stacks-block-height,
+        resolved: false,
+        resolution: none
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-private (update-creator-reputation (creator principal) (petition-id uint) (successful bool))
+  (let
+    (
+      (current-rep (default-to {
+        total-petitions: u0,
+        successful-petitions: u0,
+        reputation-score: u50,
+        verification-level: u0,
+        trust-score: u50
+      } (map-get? creator-reputation { creator: creator })))
+      (new-total (+ (get total-petitions current-rep) u1))
+      (new-successful (if successful (+ (get successful-petitions current-rep) u1) (get successful-petitions current-rep)))
+      (success-rate (if (> new-total u0) (/ (* new-successful u100) new-total) u0))
+      (new-reputation (+ u50 (/ success-rate u2)))
+      (new-trust-score (+ (* success-rate u3) (* new-reputation u2)))
+    )
+    
+    (map-set creator-reputation
+      { creator: creator }
+      {
+        total-petitions: new-total,
+        successful-petitions: new-successful,
+        reputation-score: new-reputation,
+        verification-level: (if (> new-reputation u80) u1 u0),
+        trust-score: (if (> new-trust-score u300) u300 new-trust-score)
+      }
     )
     
     (ok true)
@@ -494,3 +690,105 @@
     )
   )
 )
+
+;; Verification and reputation read-only functions
+(define-read-only (get-verifier (verifier principal))
+  (map-get? verifiers { verifier: verifier })
+)
+
+(define-read-only (get-petition-verification (petition-id uint))
+  (map-get? petition-verifications { petition-id: petition-id })
+)
+
+(define-read-only (get-creator-reputation (creator principal))
+  (map-get? creator-reputation { creator: creator })
+)
+
+(define-read-only (get-verification-challenge (petition-id uint) (challenger principal))
+  (map-get? verification-challenges { petition-id: petition-id, challenger: challenger })
+)
+
+(define-read-only (is-petition-verified (petition-id uint) (min-level uint))
+  (match (map-get? petitions { petition-id: petition-id })
+    petition (>= (get verification-level petition) min-level)
+    false
+  )
+)
+
+(define-read-only (get-creator-trust-score (creator principal))
+  (match (map-get? creator-reputation { creator: creator })
+    reputation (get trust-score reputation)
+    u50
+  )
+)
+
+(define-read-only (get-petition-trust-level (petition-id uint))
+  (match (map-get? petitions { petition-id: petition-id })
+    petition
+      (let
+        (
+          (creator-rep (get-creator-trust-score (get creator petition)))
+          (verification-bonus (* (get verification-level petition) u20))
+          (total-trust (+ creator-rep verification-bonus))
+        )
+        {
+          creator-trust: creator-rep,
+          verification-level: (get verification-level petition),
+          total-trust: total-trust,
+          trust-tier: (if (>= total-trust u200) "high" (if (>= total-trust u100) "medium" "low"))
+        }
+      )
+    { creator-trust: u50, verification-level: u0, total-trust: u50, trust-tier: "low" }
+  )
+)
+
+(define-read-only (get-verifier-stats (verifier principal))
+  (match (map-get? verifiers { verifier: verifier })
+    verifier-data
+      {
+        verification-level: (get verification-level verifier-data),
+        reputation-score: (get reputation-score verifier-data),
+        verified-count: (get verified-count verifier-data),
+        active: (get active verifier-data),
+        efficiency: (if (> (get verified-count verifier-data) u0)
+                      (/ (get reputation-score verifier-data) (get verified-count verifier-data))
+                      u0)
+      }
+    { verification-level: u0, reputation-score: u0, verified-count: u0, active: false, efficiency: u0 }
+  )
+)
+
+(define-read-only (get-verification-requirements (verification-level uint))
+  (if (is-eq verification-level u1)
+    { min-creator-trust: u60, min-verifier-level: u1, description: "Community verified" }
+    (if (is-eq verification-level u2)
+      { min-creator-trust: u80, min-verifier-level: u2, description: "Expert verified" }
+      (if (is-eq verification-level u3)
+        { min-creator-trust: u100, min-verifier-level: u3, description: "Official verified" }
+        { min-creator-trust: u0, min-verifier-level: u0, description: "Unverified" }
+      )
+    )
+  )
+)
+
+(define-read-only (can-verify-petition (verifier principal) (petition-id uint) (target-level uint))
+  (let
+    (
+      (verifier-data (unwrap! (map-get? verifiers { verifier: verifier }) false))
+      (petition (unwrap! (map-get? petitions { petition-id: petition-id }) false))
+      (creator-trust (get-creator-trust-score (get creator petition)))
+      (requirements (get-verification-requirements target-level))
+    )
+    (and
+      (get active verifier-data)
+      (>= (get verification-level verifier-data) target-level)
+      (>= creator-trust (get min-creator-trust requirements))
+      (< (get verification-level petition) target-level)
+    )
+  )
+)
+
+(define-read-only (get-total-verifiers)
+  (var-get verifier-counter)
+)
+
